@@ -574,13 +574,113 @@ void server_models::add_model(server_model_meta && meta) {
         }
     }
 
-    meta.update_args(ctx_preset, bin_path); // render args
-    meta.update_caps(base_params);
+    // Promote remote info from the preset (INI or synthetic CLI preset) onto the
+    // meta. Remote entries have no child process, so skip arg rendering / caps
+    // probing; they are always "loaded" from the router's perspective.
+    bool is_remote_entry = false;
+    std::string remote_url, remote_key, remote_id;
+    if (meta.preset.remote.has_value()) {
+        const auto & rp = meta.preset.remote.value();
+        meta.remote = server_model_remote{rp.url, rp.api_key, rp.model_id};
+        meta.status = SERVER_MODEL_STATUS_LOADED;
+        is_remote_entry = true;
+        remote_url = meta.remote->url;
+        remote_key = meta.remote->api_key;
+        remote_id  = meta.remote->model_id;
+    } else {
+        meta.update_args(ctx_preset, bin_path); // render args
+        meta.update_caps(base_params);
+    }
     std::string name = meta.name;
     mapping[name] = instance_t{
         /* subproc */ std::make_shared<server_subproc>(),
         /* meta    */ std::move(meta)
     };
+    if (is_remote_entry) {
+        fetch_remote_metadata_async(name, remote_url, remote_key, remote_id);
+    }
+}
+
+void server_models::fetch_remote_metadata_async(
+        const std::string & name,
+        const std::string & url,
+        const std::string & api_key,
+        const std::string & upstream_model) {
+    std::thread([this, name, url, api_key, upstream_model]() {
+        try {
+            auto target = parse_remote_url(url);
+            // Use ClientImpl directly: SSLClient derives from ClientImpl (not from Client),
+            // so this lets us switch between http and https with one pointer type.
+            std::unique_ptr<httplib::ClientImpl> cli(
+                new httplib::ClientImpl(target.host, target.port));
+            if (target.scheme == "https") {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+                cli.reset(new httplib::SSLClient(target.host, target.port));
+#else
+                SRV_WRN("remote %s: HTTPS metadata fetch requires CPPHTTPLIB_OPENSSL_SUPPORT\n", name.c_str());
+                return;
+#endif
+            }
+            cli->set_connection_timeout(5, 0);
+            cli->set_read_timeout(10, 0);
+            // Follow upstream redirects (e.g. HTTP -> HTTPS, or a path-level
+            // redirect) just like the inference forwarding proxy does; otherwise a
+            // 301/302 to /v1/models is reported as an error and metadata is lost.
+            cli->set_follow_location(true);
+
+            httplib::Headers hdrs;
+            if (!api_key.empty()) {
+                hdrs.emplace("Authorization", "Bearer " + api_key);
+            }
+
+            const std::string path = target.base_path + "/v1/models";
+            auto res = cli->Get(path.c_str(), hdrs);
+            if (!res) {
+                SRV_WRN("remote %s: /v1/models fetch failed (no response)\n", name.c_str());
+                return;
+            }
+            if (res->status != 200) {
+                SRV_WRN("remote %s: /v1/models returned status %d\n", name.c_str(), res->status);
+                return;
+            }
+
+            json parsed = json::parse_no_throw(res->body);
+            if (parsed.is_discarded() || !parsed.contains("data") || !parsed["data"].is_array()) {
+                SRV_WRN("remote %s: /v1/models response not in expected shape\n", name.c_str());
+                return;
+            }
+
+            json upstream_entry;
+            for (auto & m : parsed["data"]) {
+                if (!upstream_model.empty() && m.contains("id") && m["id"] == upstream_model) {
+                    upstream_entry = m;
+                    break;
+                }
+            }
+            if (upstream_entry.is_null()) {
+                // Fall back to the first entry — useful when remote-model isn't configured.
+                if (!parsed["data"].empty()) {
+                    upstream_entry = parsed["data"][0];
+                }
+            }
+            if (upstream_entry.is_null()) {
+                SRV_WRN("remote %s: /v1/models returned empty list\n", name.c_str());
+                return;
+            }
+
+            std::unique_lock<std::mutex> lk(mutex);
+            auto it = mapping.find(name);
+            if (it != mapping.end()) {
+                it->second.meta.loaded_info = json{{"upstream", upstream_entry}};
+                SRV_INF("remote %s: cached upstream metadata (id=%s)\n",
+                    name.c_str(),
+                    upstream_entry.contains("id") ? std::string(upstream_entry["id"]).c_str() : "?");
+            }
+            cv.notify_all();
+        } catch (const std::exception & e) {
+            SRV_WRN("remote %s: upstream metadata fetch threw: %s\n", name.c_str(), e.what());
+        }
+    }).detach();
 }
 
 static bool has_sidecar(const std::vector<std::string> & sidecars, const std::string & kind) {
@@ -879,6 +979,31 @@ void server_models::load_models() {
         return source_map.count(name) ? source_map.at(name) : SERVER_MODEL_SOURCE_PRESET;
     };
 
+    // Inject --remote-model declarations as synthetic presets. These take
+    // precedence over identically-named entries from cache / models-dir / INI.
+    for (const auto & decl : base_params.remote_models) {
+        common_preset p;
+        p.name = decl.name;
+        p.remote = common_preset_remote{decl.url, decl.api_key, decl.model_id};
+        if (!decl.aliases.empty()) {
+            std::string joined;
+            for (const auto & a : decl.aliases) {
+                if (!joined.empty()) joined += ",";
+                joined += a;
+            }
+            p.set_option(ctx_preset, "LLAMA_ARG_ALIAS", joined);
+        }
+        if (!decl.tags.empty()) {
+            std::string joined;
+            for (const auto & t : decl.tags) {
+                if (!joined.empty()) joined += ",";
+                joined += t;
+            }
+            p.set_option(ctx_preset, "LLAMA_ARG_TAGS", joined);
+        }
+        final_presets[decl.name] = p;
+    }
+
     // hide cache models whose resolved file is already used by a preset with dedup-cache-models enabled
     std::set<std::string> hidden_models;
     {
@@ -994,6 +1119,7 @@ void server_models::load_models() {
                 /* progress      */ {},
                 /* exit_code     */ 0,
                 /* stop_timeout  */ DEFAULT_STOP_TIMEOUT,
+                /* remote        */ std::nullopt,
                 // /* need_download */ false,
             };
             add_model(std::move(meta));
@@ -1140,6 +1266,7 @@ void server_models::load_models() {
                     /* progress      */ {},
                     /* exit_code     */ 0,
                     /* stop_timeout  */ DEFAULT_STOP_TIMEOUT,
+                    /* remote        */ std::nullopt,
                     // /* need_download */ false,
                 };
                 add_model(std::move(meta));
@@ -1814,26 +1941,105 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
         // sleep after req_count++, so the model counts as busy while we wait here
         std::this_thread::sleep_for(std::chrono::seconds(2));
     }
-    SRV_TRC("proxying request to model %s on port %d\n", name.c_str(), meta->port);
+
+    // Default: forward to the local child server instance.
+    std::string scheme = "http";
+    std::string host   = CHILD_ADDR;
+    int         port   = meta->port;
+    std::string body   = req.body;
+    std::string remote_base_path; // set only for remote entries
+    std::string body_rewrite_from, body_rewrite_to;
+
+    if (meta->is_remote()) {
+        if (!remote_allows_path(req.path)) {
+            throw std::invalid_argument(
+                "endpoint '" + req.path + "' is not supported for remote model '" + name + "'");
+        }
+        auto target = parse_remote_url(meta->remote->url);
+        scheme = target.scheme;
+        host   = target.host;
+        port   = target.port;
+        remote_base_path = target.base_path;
+
+        // Rewrite the upstream's `"model":"<id>"` back to the router-side name
+        // on the response stream, so clients never see the upstream's internal id.
+        if (!meta->remote->model_id.empty() && meta->remote->model_id != meta->name) {
+            body_rewrite_from = "\"model\":\"" + meta->remote->model_id + "\"";
+            body_rewrite_to   = "\"model\":\"" + meta->name + "\"";
+        }
+
+        // Rewrite JSON "model" field for POST inference calls when an upstream
+        // model id is configured. Keep other request shapes (GET / empty body) untouched.
+        if (method == "POST" && !meta->remote->model_id.empty() && !body.empty()) {
+            json j = json::parse_no_throw(body);
+            if (!j.is_discarded() && j.is_object() && j.contains("model")) {
+                j["model"] = meta->remote->model_id;
+                body = j.dump();
+            }
+        }
+    }
+
+    SRV_TRC("proxying request to model %s%s\n", name.c_str(),
+        meta->is_remote() ? " (remote)" : "");
     std::string proxy_path = req.path;
+    if (meta->is_remote()) {
+        proxy_path = remote_base_path + req.path;
+    }
     if (!req.query_string.empty()) {
         proxy_path += '?' + req.query_string;
     }
+
+    // Headers: start from the child request headers, then for remote entries
+    // replace any client-supplied Authorization with the configured per-model key.
+    auto headers = child_request_headers(req.headers);
+    if (meta->is_remote()) {
+        // Replace any client-supplied Authorization with the configured per-model key.
+        // Compare the header name case-insensitively (to_lower_copy is defined later).
+        auto header_is_auth = [](const std::string & name) {
+            if (name.size() != 13) { // "authorization" is 13 chars
+                return false;
+            }
+            for (size_t k = 0; k < 13; ++k) {
+                char c = name[k];
+                if (c >= 'A' && c <= 'Z') {
+                    c = char(c + 32);
+                }
+                if (c != "authorization"[k]) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (auto it = headers.begin(); it != headers.end(); ) {
+            if (header_is_auth(it->first)) {
+                it = headers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!meta->remote->api_key.empty()) {
+            headers["Authorization"] = "Bearer " + meta->remote->api_key;
+        }
+    }
+
     auto proxy = std::make_unique<server_http_proxy>(
             method,
-            "http",
-            CHILD_ADDR,
-            meta->port,
+            scheme,
+            host,
+            port,
             proxy_path,
-            child_request_headers(req.headers),
-            req.body,
+            headers,
+            body,
             req.files,
             // a detached request belongs to a replay session
             detached
                 ? std::function<bool()>([]() { return false; })
                 : req.should_stop,
             base_params.timeout_read,
-            base_params.timeout_write
+            base_params.timeout_write,
+            /* resolved_addr */ "",
+            body_rewrite_from,
+            body_rewrite_to
             );
 
     proxy->cleanup = [this, name]() {
@@ -2169,6 +2375,34 @@ void server_models_routes::init_routes() {
         auto error_res = std::make_unique<server_http_res>();
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
+        }
+        // Remote entries have no local /props: upstreams (vLLM, OpenAI, ...) don't
+        // expose the llama.cpp props schema. Answer /props?model=<remote> with a
+        // synthetic response built from the cached upstream metadata fetched at
+        // boot, otherwise the UI logs 400s and fails to render per-model info.
+        if (req.path == "/props") {
+            auto meta = models.get_meta(name);
+            if (meta.has_value() && meta->is_remote()) {
+                auto res = std::make_unique<server_http_res>();
+                json upstream = meta->loaded_info.is_object() && meta->loaded_info.contains("upstream")
+                    ? meta->loaded_info["upstream"]
+                    : json::object();
+                int64_t n_ctx = 0;
+                if (upstream.contains("max_model_len")) {
+                    try { n_ctx = upstream["max_model_len"].get<int64_t>(); } catch (...) {}
+                }
+                res_ok(res, {
+                    {"model_alias", name},
+                    {"model_path",  "remote:" + (meta->remote.has_value() ? meta->remote->url : std::string("remote"))},
+                    {"default_generation_settings", {
+                        {"params", json{}},
+                        {"n_ctx",  n_ctx},
+                    }},
+                    {"remote", true},
+                    {"upstream", upstream},
+                });
+                return res;
+            }
         }
         if (autoload) {
             models.ensure_model_ready(name, req.should_stop);
@@ -2738,7 +2972,9 @@ server_http_proxy::server_http_proxy(
         const std::function<bool()> should_stop,
         int32_t timeout_read,
         int32_t timeout_write,
-        const std::string & resolved_addr
+        const std::string & resolved_addr,
+        const std::string & body_rewrite_from,
+        const std::string & body_rewrite_to
         ) {
     // shared between reader and writer threads
     auto cli  = std::make_shared<httplib::ClientImpl>(host, port);
@@ -2805,11 +3041,50 @@ server_http_proxy::server_http_proxy(
         headers_sent->store(true);
         return pipe->write(make_header_msg(response)); // send headers first
     };
-    httplib::ContentReceiverWithProgress content_receiver = [pipe](const char * data, size_t data_length, size_t, size_t) {
-        // send data chunks
-        // returns false if pipe is closed / broken (signal to stop receiving)
-        return pipe->write({{}, 0, std::string(data, data_length), ""});
-    };
+    // Optional response-body substring rewrite. Used by remote proxies to rewrite
+    // `"model":"<upstream-id>"` back to the router-side name so clients never see
+    // the upstream's internal id. `tail` retains the last (from.size()-1) bytes
+    // between callbacks so a needle straddling a chunk boundary still matches.
+    const bool   do_rewrite = !body_rewrite_from.empty();
+    auto         tail       = std::make_shared<std::string>();
+    const auto   rw_from    = body_rewrite_from;
+    const auto   rw_to      = body_rewrite_to;
+
+    httplib::ContentReceiverWithProgress content_receiver =
+        [pipe, do_rewrite, tail, rw_from, rw_to](const char * data, size_t data_length, size_t, size_t) {
+            if (!do_rewrite) {
+                // send data chunks
+                return pipe->write({{}, 0, std::string(data, data_length), ""});
+            }
+            // Concatenate any retained tail with this chunk.
+            std::string work;
+            work.reserve(tail->size() + data_length);
+            work.append(*tail);
+            work.append(data, data_length);
+            // Replace every occurrence of rw_from with rw_to.
+            if (rw_from != rw_to) {
+                size_t pos = 0;
+                while ((pos = work.find(rw_from, pos)) != std::string::npos) {
+                    work.replace(pos, rw_from.size(), rw_to);
+                    pos += rw_to.size();
+                }
+            }
+            // Retain the last (rw_from.size()-1) bytes to catch a needle
+            // straddling the boundary of the next chunk.
+            const size_t keep = rw_from.empty() ? 0 : rw_from.size() - 1;
+            if (keep > 0 && work.size() > keep) {
+                tail->assign(work, work.size() - keep, keep);
+                work.resize(work.size() - keep);
+            } else {
+                tail->clear();
+            }
+            if (!work.empty()) {
+                if (!pipe->write({{}, 0, std::move(work), ""})) {
+                    return false;
+                }
+            }
+            return true;
+        };
 
     // when files are present, the body was converted from multipart form data to JSON
     // we need to reconstruct the multipart body for the downstream server

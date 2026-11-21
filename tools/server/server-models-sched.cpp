@@ -222,6 +222,10 @@ void server_models_sched::check_lock(std::unique_lock<std::mutex> & lk) {
 size_t server_models_sched::count_running() {
     size_t count = 0;
     for (const auto & m : models.mapping) {
+        // remote entries don't consume a models_max slot; upstream lifecycle is external
+        if (m.second.meta.is_remote()) {
+            continue;
+        }
         if (m.second.meta.is_running()) {
             count++;
         }

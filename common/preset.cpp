@@ -17,6 +17,33 @@ static std::string rm_leading_dashes(const std::string & str) {
     return str.substr(pos);
 }
 
+// Expand ${VAR} references in a string using process environment. Missing vars
+// are an error so secrets-by-typo don't silently turn into empty tokens. Used
+// for `remote-api-key` values from INI presets.
+static std::string expand_env_vars(const std::string & in) {
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0;
+    while (i < in.size()) {
+        if (in[i] == '$' && i + 1 < in.size() && in[i+1] == '{') {
+            size_t end = in.find('}', i + 2);
+            if (end == std::string::npos) {
+                throw std::runtime_error("unterminated ${...} in value");
+            }
+            std::string var = in.substr(i + 2, end - (i + 2));
+            const char * v = std::getenv(var.c_str());
+            if (v == nullptr) {
+                throw std::runtime_error("environment variable not set: " + var);
+            }
+            out.append(v);
+            i = end + 1;
+        } else {
+            out.push_back(in[i++]);
+        }
+    }
+    return out;
+}
+
 static std::string canonical_tag(const std::string & tag) {
     static const std::regex re_tag("[-.]([A-Z0-9_]+)$", std::regex::icase);
     std::smatch m;
@@ -136,6 +163,10 @@ bool common_preset::get_option(const std::string & env, std::string & value) con
 void common_preset::merge(const common_preset & other) {
     for (const auto & [opt, val] : other.options) {
         options[opt] = val; // overwrite existing options
+    }
+    // Carry remote info from the higher-priority preset, if present.
+    if (other.remote.has_value()) {
+        remote = other.remote;
     }
 }
 
@@ -308,6 +339,33 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
             }
 
             LOG_DBG("option: %s = %s\n", key.c_str(), value.c_str());
+            // Remote-entry keys: intercept before key_to_opt lookup. These
+            // declare a vLLM-style upstream and are not CLI args.
+            // `remote-port = N` is sugar for `remote-url = http://127.0.0.1:N`.
+            if (key == "remote-url" || key == "remote-api-key" || key == "remote-model" || key == "remote-port") {
+                if (!preset.remote.has_value()) {
+                    preset.remote.emplace();
+                }
+                if      (key == "remote-url")     preset.remote->url      = value;
+                else if (key == "remote-api-key") preset.remote->api_key  = expand_env_vars(value);
+                else if (key == "remote-model")   preset.remote->model_id = value;
+                else /* remote-port */ {
+                    if (!preset.remote->url.empty()) {
+                        throw std::runtime_error(string_format(
+                            "preset '%s': remote-port and remote-url are mutually exclusive",
+                            preset.name.c_str()));
+                    }
+                    try {
+                        (void) std::stoi(value); // validate
+                    } catch (...) {
+                        throw std::runtime_error(string_format(
+                            "preset '%s': remote-port must be an integer, got '%s'",
+                            preset.name.c_str(), value.c_str()));
+                    }
+                    preset.remote->url = "http://127.0.0.1:" + value;
+                }
+                continue;
+            }
             if (filter_allowed_keys && allowed_keys.find(key) == allowed_keys.end()) {
                 throw std::runtime_error(string_format(
                     "option '%s' is not allowed in remote presets",
